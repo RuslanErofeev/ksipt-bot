@@ -1,5 +1,6 @@
- """
-Telegram-бот расписания КСИПТ
+"""
+Telegram-бот расписания КСИПТ (https://ksiptrasp.ru)
+Поддержка групп и преподавателей.
 """
 
 import asyncio
@@ -117,33 +118,39 @@ async def get_all_users_with_reminders() -> List[Dict]:
             return [dict(r) for r in rows]
 
 
-async def fetch_json(url: str) -> Any:
-    async with aiohttp.ClientSession() as session:
-        async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-            resp.raise_for_status()
-            return await resp.json()
+async def fetch_json(session: aiohttp.ClientSession, url: str) -> Any:
+    async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+        resp.raise_for_status()
+        return await resp.json()
 
 
 async def get_groups() -> List[Dict]:
-    return await fetch_json(f"{API_BASE}/groups")
+    async with aiohttp.ClientSession() as session:
+        return await fetch_json(session, f"{API_BASE}/groups")
 
 
 async def get_teachers() -> List[Dict]:
-    return await fetch_json(f"{API_BASE}/teachers")
+    async with aiohttp.ClientSession() as session:
+        return await fetch_json(session, f"{API_BASE}/teachers")
 
 
 async def get_timetable(group_id: str, week_start: date) -> List[Dict]:
     week_str = week_start.strftime("%Y-%m-%d")
-    return await fetch_json(f"{API_BASE}/groups/{group_id}/timetable?weekStart={week_str}")
+    url = f"{API_BASE}/groups/{group_id}/timetable?weekStart={week_str}"
+    async with aiohttp.ClientSession() as session:
+        return await fetch_json(session, url)
 
 
 async def get_teacher_timetable(teacher_id: str, week_start: date) -> List[Dict]:
     week_str = week_start.strftime("%Y-%m-%d")
-    return await fetch_json(f"{API_BASE}/teachers/{teacher_id}/timetable?weekStart={week_str}")
+    url = f"{API_BASE}/teachers/{teacher_id}/timetable?weekStart={week_str}"
+    async with aiohttp.ClientSession() as session:
+        return await fetch_json(session, url)
 
 
 async def get_announcements() -> List[Dict]:
-    return await fetch_json(f"{API_BASE}/announcements")
+    async with aiohttp.ClientSession() as session:
+        return await fetch_json(session, f"{API_BASE}/announcements")
 
 
 def get_monday(d: date = None) -> date:
@@ -197,7 +204,12 @@ def groups_keyboard(groups: List[Dict], page: int = 0, per_page: int = 8) -> Inl
     start = page * per_page
     end = start + per_page
     chunk = groups[start:end]
-    buttons = [[InlineKeyboardButton(text=g["name"], callback_data=f"grp:{g['id']}:{g['name'][:40]}")] for g in chunk]
+    buttons = []
+    for g in chunk:
+        buttons.append([InlineKeyboardButton(
+            text=g["name"],
+            callback_data=f"grp:{g['id']}:{g['name'][:40]}"
+        )])
     nav = []
     if page > 0:
         nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"gpage:{page-1}"))
@@ -212,7 +224,12 @@ def teachers_keyboard(teachers: List[Dict], page: int = 0, per_page: int = 8) ->
     start = page * per_page
     end = start + per_page
     chunk = teachers[start:end]
-    buttons = [[InlineKeyboardButton(text=t["name"], callback_data=f"tch:{t['id']}:{t['name'][:40]}")] for t in chunk]
+    buttons = []
+    for t in chunk:
+        buttons.append([InlineKeyboardButton(
+            text=t["name"],
+            callback_data=f"tch:{t['id']}:{t['name'][:40]}"
+        )])
     nav = []
     if page > 0:
         nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"tpage:{page-1}"))
@@ -242,32 +259,24 @@ async def cmd_start(message: Message, state: FSMContext):
 @router.message(F.text == "👥 Группа")
 @router.message(Command("group"))
 async def cmd_change_group(message: Message, state: FSMContext):
-    try:
-        groups = await get_groups()
-        groups = sorted(groups, key=lambda x: x["name"])
-        await state.update_data(all_groups=groups)
-        await message.answer("Выбери группу:", reply_markup=groups_keyboard(groups, 0))
-        await state.set_state(GroupStates.waiting_group)
-    except Exception as e:
-        await message.answer(f"Ошибка при загрузке групп: {e}")
+    groups = await get_groups()
+    groups = sorted(groups, key=lambda x: x["name"])
+    await state.update_data(all_groups=groups)
+    await message.answer("Выбери группу:", reply_markup=groups_keyboard(groups, 0))
+    await state.set_state(GroupStates.waiting_group)
 
 
-@router.message(F.text.in_({"👨‍🏫 Преподаватель", "Преподаватель"}))
+@router.message(F.text == "👨‍🏫 Преподаватель")
 @router.message(Command("teacher"))
 async def cmd_change_teacher(message: Message, state: FSMContext):
-    try:
-        await message.answer("Загружаю список преподавателей...")
-        teachers = await get_teachers()
-        teachers = sorted(teachers, key=lambda x: x["name"])
-        await state.update_data(all_teachers=teachers)
-        await message.answer(
-            f"Найдено преподавателей: {len(teachers)}\nВыбери или нажми «Поиск по фамилии»:",
-            reply_markup=teachers_keyboard(teachers, 0)
-        )
-        await state.set_state(TeacherStates.waiting_teacher)
-    except Exception as e:
-        logger.exception("Ошибка в /teacher")
-        await message.answer(f"Ошибка при загрузке преподавателей:\n<code>{e}</code>", parse_mode="HTML")
+    teachers = await get_teachers()
+    teachers = sorted(teachers, key=lambda x: x["name"])
+    await state.update_data(all_teachers=teachers)
+    await message.answer(
+        "Выбери преподавателя или нажми «Поиск по фамилии»:",
+        reply_markup=teachers_keyboard(teachers, 0)
+    )
+    await state.set_state(TeacherStates.waiting_teacher)
 
 
 @router.callback_query(F.data.startswith("gpage:"))
@@ -299,42 +308,50 @@ async def cb_teacher_search(callback: CallbackQuery, state: FSMContext):
 
 @router.message(TeacherStates.searching)
 async def process_teacher_search(message: Message, state: FSMContext):
-    try:
-        query = message.text.strip().lower()
-        teachers = await get_teachers()
-        found = [t for t in teachers if query in t["name"].lower()]
-        found = sorted(found, key=lambda x: x["name"])
+    query = message.text.strip().lower()
+    teachers = await get_teachers()
+    found = [t for t in teachers if query in t["name"].lower()]
+    found = sorted(found, key=lambda x: x["name"])
 
-        if not found:
-            await message.answer("Никого не нашёл. Попробуй другую фамилию или /teacher")
-            return
+    if not found:
+        await message.answer("Никого не нашёл. Попробуй другую фамилию или /teacher")
+        return
 
-        await state.update_data(all_teachers=found)
-        await message.answer(f"Найдено: {len(found)}\nВыбери:", reply_markup=teachers_keyboard(found, 0))
-        await state.set_state(TeacherStates.waiting_teacher)
-    except Exception as e:
-        await message.answer(f"Ошибка поиска: {e}")
+    await state.update_data(all_teachers=found)
+    await message.answer(
+        f"Найдено: {len(found)}\nВыбери:",
+        reply_markup=teachers_keyboard(found, 0)
+    )
+    await state.set_state(TeacherStates.waiting_teacher)
 
 
 @router.callback_query(F.data.startswith("grp:"))
 async def cb_select_group(callback: CallbackQuery, state: FSMContext):
     parts = callback.data.split(":", 2)
-    group_id, group_name = parts[1], parts[2]
+    group_id = parts[1]
+    group_name = parts[2]
     await set_user_group(callback.from_user.id, group_id, group_name)
     await state.clear()
-    await callback.message.edit_text(f"✅ Группа: <b>{group_name}</b>", parse_mode="HTML")
-    await callback.message.answer("Готово!", reply_markup=main_keyboard())
+    await callback.message.edit_text(
+        f"✅ Группа установлена: <b>{group_name}</b>",
+        parse_mode="HTML"
+    )
+    await callback.message.answer("Теперь можешь смотреть расписание:", reply_markup=main_keyboard())
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("tch:"))
 async def cb_select_teacher(callback: CallbackQuery, state: FSMContext):
     parts = callback.data.split(":", 2)
-    teacher_id, teacher_name = parts[1], parts[2]
+    teacher_id = parts[1]
+    teacher_name = parts[2]
     await set_user_teacher(callback.from_user.id, teacher_id, teacher_name)
     await state.clear()
-    await callback.message.edit_text(f"✅ Преподаватель: <b>{teacher_name}</b>", parse_mode="HTML")
-    await callback.message.answer("Готово! Теперь можно смотреть его расписание.", reply_markup=main_keyboard())
+    await callback.message.edit_text(
+        f"✅ Преподаватель установлен: <b>{teacher_name}</b>",
+        parse_mode="HTML"
+    )
+    await callback.message.answer("Теперь можешь смотреть его расписание:", reply_markup=main_keyboard())
     await callback.answer()
 
 
@@ -349,28 +366,25 @@ async def cmd_today(message: Message):
     today = datetime.now(TIMEZONE).date()
     monday = get_monday(today)
 
-    try:
-        if user.get("group_id"):
-            lessons = await get_timetable(user["group_id"], monday)
-            day_lessons = [l for l in lessons if l.get("occurrenceDate", "").startswith(today.isoformat())]
-            if not day_lessons:
-                day_lessons = [l for l in lessons if l.get("dayOfWeek") == today.isoweekday()]
-            text = format_day_schedule(day_lessons, f"📅 Сегодня — {user.get('group_name', '')}")
-            await message.answer(text, parse_mode="HTML", reply_markup=main_keyboard())
-            return
+    if user.get("group_id"):
+        lessons = await get_timetable(user["group_id"], monday)
+        day_lessons = [l for l in lessons if l.get("occurrenceDate", "").startswith(today.isoformat())]
+        if not day_lessons:
+            day_lessons = [l for l in lessons if l.get("dayOfWeek") == today.isoweekday()]
+        text = format_day_schedule(day_lessons, f"📅 Сегодня ({today.strftime('%d.%m.%Y')}) — {user.get('group_name', '')}")
+        await message.answer(text, parse_mode="HTML", reply_markup=main_keyboard())
+        return
 
-        if user.get("teacher_id"):
-            lessons = await get_teacher_timetable(user["teacher_id"], monday)
-            day_lessons = [l for l in lessons if l.get("occurrenceDate", "").startswith(today.isoformat())]
-            if not day_lessons:
-                day_lessons = [l for l in lessons if l.get("dayOfWeek") == today.isoweekday()]
-            text = format_day_schedule(day_lessons, f"📅 Сегодня — {user.get('teacher_name', '')}", is_teacher=True)
-            await message.answer(text, parse_mode="HTML", reply_markup=main_keyboard())
-            return
+    if user.get("teacher_id"):
+        lessons = await get_teacher_timetable(user["teacher_id"], monday)
+        day_lessons = [l for l in lessons if l.get("occurrenceDate", "").startswith(today.isoformat())]
+        if not day_lessons:
+            day_lessons = [l for l in lessons if l.get("dayOfWeek") == today.isoweekday()]
+        text = format_day_schedule(day_lessons, f"📅 Сегодня ({today.strftime('%d.%m.%Y')}) — {user.get('teacher_name', '')}", is_teacher=True)
+        await message.answer(text, parse_mode="HTML", reply_markup=main_keyboard())
+        return
 
-        await message.answer("Сначала выбери группу или преподавателя")
-    except Exception as e:
-        await message.answer(f"Ошибка: {e}")
+    await message.answer("Сначала выбери группу или преподавателя")
 
 
 @router.message(F.text == "📆 Завтра")
@@ -384,28 +398,25 @@ async def cmd_tomorrow(message: Message):
     tomorrow = datetime.now(TIMEZONE).date() + timedelta(days=1)
     monday = get_monday(tomorrow)
 
-    try:
-        if user.get("group_id"):
-            lessons = await get_timetable(user["group_id"], monday)
-            day_lessons = [l for l in lessons if l.get("occurrenceDate", "").startswith(tomorrow.isoformat())]
-            if not day_lessons:
-                day_lessons = [l for l in lessons if l.get("dayOfWeek") == tomorrow.isoweekday()]
-            text = format_day_schedule(day_lessons, f"📆 Завтра — {user.get('group_name', '')}")
-            await message.answer(text, parse_mode="HTML", reply_markup=main_keyboard())
-            return
+    if user.get("group_id"):
+        lessons = await get_timetable(user["group_id"], monday)
+        day_lessons = [l for l in lessons if l.get("occurrenceDate", "").startswith(tomorrow.isoformat())]
+        if not day_lessons:
+            day_lessons = [l for l in lessons if l.get("dayOfWeek") == tomorrow.isoweekday()]
+        text = format_day_schedule(day_lessons, f"📆 Завтра ({tomorrow.strftime('%d.%m.%Y')}) — {user.get('group_name', '')}")
+        await message.answer(text, parse_mode="HTML", reply_markup=main_keyboard())
+        return
 
-        if user.get("teacher_id"):
-            lessons = await get_teacher_timetable(user["teacher_id"], monday)
-            day_lessons = [l for l in lessons if l.get("occurrenceDate", "").startswith(tomorrow.isoformat())]
-            if not day_lessons:
-                day_lessons = [l for l in lessons if l.get("dayOfWeek") == tomorrow.isoweekday()]
-            text = format_day_schedule(day_lessons, f"📆 Завтра — {user.get('teacher_name', '')}", is_teacher=True)
-            await message.answer(text, parse_mode="HTML", reply_markup=main_keyboard())
-            return
+    if user.get("teacher_id"):
+        lessons = await get_teacher_timetable(user["teacher_id"], monday)
+        day_lessons = [l for l in lessons if l.get("occurrenceDate", "").startswith(tomorrow.isoformat())]
+        if not day_lessons:
+            day_lessons = [l for l in lessons if l.get("dayOfWeek") == tomorrow.isoweekday()]
+        text = format_day_schedule(day_lessons, f"📆 Завтра ({tomorrow.strftime('%d.%m.%Y')}) — {user.get('teacher_name', '')}", is_teacher=True)
+        await message.answer(text, parse_mode="HTML", reply_markup=main_keyboard())
+        return
 
-        await message.answer("Сначала выбери группу или преподавателя")
-    except Exception as e:
-        await message.answer(f"Ошибка: {e}")
+    await message.answer("Сначала выбери группу или преподавателя")
 
 
 @router.message(F.text == "🗓 Неделя")
@@ -420,62 +431,59 @@ async def cmd_week(message: Message):
     is_teacher = False
     title_name = ""
 
-    try:
-        if user.get("group_id"):
-            lessons = await get_timetable(user["group_id"], monday)
-            title_name = user.get("group_name", "")
-        elif user.get("teacher_id"):
-            lessons = await get_teacher_timetable(user["teacher_id"], monday)
-            is_teacher = True
-            title_name = user.get("teacher_name", "")
-        else:
-            await message.answer("Сначала выбери группу или преподавателя")
-            return
+    if user.get("group_id"):
+        lessons = await get_timetable(user["group_id"], monday)
+        title_name = user.get("group_name", "")
+    elif user.get("teacher_id"):
+        lessons = await get_teacher_timetable(user["teacher_id"], monday)
+        is_teacher = True
+        title_name = user.get("teacher_name", "")
+    else:
+        await message.answer("Сначала выбери группу или преподавателя")
+        return
 
-        by_day: Dict[int, List] = {}
-        for l in lessons:
-            by_day.setdefault(l.get("dayOfWeek"), []).append(l)
+    by_day: Dict[int, List] = {}
+    for l in lessons:
+        dow = l.get("dayOfWeek")
+        by_day.setdefault(dow, []).append(l)
 
-        parts = [f"<b>🗓 Неделя — {title_name}</b>\n"]
-        for dow in range(1, 8):
-            day_les = by_day.get(dow, [])
-            if not day_les:
-                continue
-            day_date = monday + timedelta(days=dow - 1)
-            parts.append(f"\n<b>{day_name(dow)} ({day_date.strftime('%d.%m')})</b>")
-            for les in sorted(day_les, key=lambda x: x.get("lessonNumber", 0)):
-                time_str = f"{les.get('startTime', '?')}–{les.get('endTime', '?')}"
-                subj = les.get("subject") or "—"
-                room = les.get("classroom") or "—"
-                if is_teacher:
-                    extra = les.get("groupName") or "—"
-                    parts.append(f"  {les.get('lessonNumber')}. {time_str} | {subj} | {room} | {extra}")
-                else:
-                    parts.append(f"  {les.get('lessonNumber')}. {time_str} | {subj} | {room}")
+    parts = [f"<b>🗓 Неделя ({monday.strftime('%d.%m')} – {(monday + timedelta(days=6)).strftime('%d.%m')}) — {title_name}</b>\n"]
+    for dow in range(1, 8):
+        day_les = by_day.get(dow, [])
+        if not day_les:
+            continue
+        day_date = monday + timedelta(days=dow - 1)
+        parts.append(f"\n<b>{day_name(dow)} ({day_date.strftime('%d.%m')})</b>")
+        for les in sorted(day_les, key=lambda x: x.get("lessonNumber", 0)):
+            time_str = f"{les.get('startTime', '?')}–{les.get('endTime', '?')}"
+            subj = les.get("subject") or "—"
+            room = les.get("classroom") or "—"
+            if is_teacher:
+                extra = les.get("groupName") or "—"
+                parts.append(f"  {les.get('lessonNumber')}. {time_str} | {subj} | {room} | {extra}")
+            else:
+                parts.append(f"  {les.get('lessonNumber')}. {time_str} | {subj} | {room}")
 
-        text = "\n".join(parts)
-        if len(text) > 4000:
-            await message.answer(text[:4000], parse_mode="HTML")
-            await message.answer(text[4000:], parse_mode="HTML", reply_markup=main_keyboard())
-        else:
-            await message.answer(text, parse_mode="HTML", reply_markup=main_keyboard())
-    except Exception as e:
-        await message.answer(f"Ошибка: {e}")
+    text = "\n".join(parts)
+    if len(text) > 4000:
+        await message.answer(text[:4000], parse_mode="HTML")
+        await message.answer(text[4000:], parse_mode="HTML", reply_markup=main_keyboard())
+    else:
+        await message.answer(text, parse_mode="HTML", reply_markup=main_keyboard())
 
 
 @router.message(F.text == "📢 Объявления")
 @router.message(Command("announcements"))
 async def cmd_announcements(message: Message):
-    try:
-        anns = await get_announcements()
-        active = [a for a in anns if a.get("isActive")]
-        if not active:
-            await message.answer("Активных объявлений нет.")
-            return
-        lines = ["<b>📢 Объявления:</b>\n"] + [f"• {a.get('message', '')}" for a in active]
-        await message.answer("\n".join(lines), parse_mode="HTML", reply_markup=main_keyboard())
-    except Exception as e:
-        await message.answer(f"Ошибка: {e}")
+    anns = await get_announcements()
+    active = [a for a in anns if a.get("isActive")]
+    if not active:
+        await message.answer("Активных объявлений нет.")
+        return
+    lines = ["<b>📢 Объявления:</b>\n"]
+    for a in active:
+        lines.append(f"• {a.get('message', '')}")
+    await message.answer("\n".join(lines), parse_mode="HTML", reply_markup=main_keyboard())
 
 
 @router.message(F.text == "🔔 Напоминания")
@@ -487,13 +495,17 @@ async def cmd_reminders(message: Message):
         return
     enabled = bool(user.get("reminders_enabled", 1))
     status = "включены ✅" if enabled else "выключены ❌"
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="Включить", callback_data="rem:on"),
-        InlineKeyboardButton(text="Выключить", callback_data="rem:off"),
-    ]])
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="Включить", callback_data="rem:on"),
+            InlineKeyboardButton(text="Выключить", callback_data="rem:off"),
+        ]
+    ])
     await message.answer(
-        f"Напоминания сейчас <b>{status}</b>.\nБот присылает сообщение за {REMIND_BEFORE_MINUTES} мин. до пары (только для групп).",
-        parse_mode="HTML", reply_markup=kb
+        f"Напоминания сейчас <b>{status}</b>.\n"
+        f"Бот будет присылать сообщение за {REMIND_BEFORE_MINUTES} мин. до начала пары (только для групп).",
+        parse_mode="HTML",
+        reply_markup=kb
     )
 
 
@@ -501,15 +513,25 @@ async def cmd_reminders(message: Message):
 async def cb_reminders(callback: CallbackQuery):
     enabled = callback.data == "rem:on"
     await set_reminders(callback.from_user.id, enabled)
-    await callback.message.edit_text(f"Напоминания {'включены ✅' if enabled else 'выключены ❌'}")
+    status = "включены ✅" if enabled else "выключены ❌"
+    await callback.message.edit_text(f"Напоминания {status}")
     await callback.answer()
 
 
 @router.message(Command("help"))
 async def cmd_help(message: Message):
     await message.answer(
-        "<b>Команды:</b>\n/start /group /teacher /today /tomorrow /week /announcements /reminders",
-        parse_mode="HTML", reply_markup=main_keyboard()
+        "<b>Команды:</b>\n"
+        "/start — начать\n"
+        "/group — выбрать группу\n"
+        "/teacher — выбрать преподавателя\n"
+        "/today — сегодня\n"
+        "/tomorrow — завтра\n"
+        "/week — неделя\n"
+        "/announcements — объявления\n"
+        "/reminders — напоминания\n",
+        parse_mode="HTML",
+        reply_markup=main_keyboard()
     )
 
 
@@ -518,48 +540,67 @@ async def check_and_send_reminders(bot: Bot):
     target_time = (now + timedelta(minutes=REMIND_BEFORE_MINUTES)).strftime("%H:%M")
     today = now.date()
     monday = get_monday(today)
+
     users = await get_all_users_with_reminders()
     if not users:
         return
-    cache = {}
+
+    cache: Dict[str, List[Dict]] = {}
+
     for user in users:
         gid = user["group_id"]
         if gid not in cache:
             try:
                 cache[gid] = await get_timetable(gid, monday)
-            except:
+            except Exception as e:
+                logger.error(f"Ошибка получения расписания {gid}: {e}")
                 continue
-        for les in cache[gid]:
-            if les.get("occurrenceDate", "").startswith(today.isoformat()) and les.get("startTime") == target_time:
+
+        lessons = cache[gid]
+        for les in lessons:
+            if not les.get("occurrenceDate", "").startswith(today.isoformat()):
+                continue
+            if les.get("startTime") == target_time:
+                text = (
+                    f"⏰ <b>Через {REMIND_BEFORE_MINUTES} минут начинается пара!</b>\n\n"
+                    f"{format_lesson(les)}"
+                )
                 try:
-                    await bot.send_message(user["user_id"], f"⏰ Через {REMIND_BEFORE_MINUTES} мин. пара!\n\n{format_lesson(les)}", parse_mode="HTML")
-                except:
-                    pass
+                    await bot.send_message(user["user_id"], text, parse_mode="HTML")
+                except Exception as e:
+                    logger.warning(f"Не удалось отправить напоминание {user['user_id']}: {e}")
 
 
 async def main():
     if not BOT_TOKEN or BOT_TOKEN == "ВСТАВЬ_ТОКЕН_СЮДА":
-        print("Нет токена!")
+        print("❌ Укажи токен бота!")
         return
+
     await init_db()
+
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
+
     await bot.set_my_commands([
-        BotCommand(command="start", description="Старт"),
-        BotCommand(command="teacher", description="Преподаватель"),
-        BotCommand(command="group", description="Группа"),
-        BotCommand(command="today", description="Сегодня"),
-        BotCommand(command="tomorrow", description="Завтра"),
-        BotCommand(command="week", description="Неделя"),
+        BotCommand(command="start", description="Запустить бота"),
+        BotCommand(command="today", description="Расписание на сегодня"),
+        BotCommand(command="tomorrow", description="На завтра"),
+        BotCommand(command="week", description="На неделю"),
+        BotCommand(command="group", description="Выбрать группу"),
+        BotCommand(command="teacher", description="Выбрать преподавателя"),
+        BotCommand(command="announcements", description="Объявления"),
+        BotCommand(command="reminders", description="Напоминания"),
+        BotCommand(command="help", description="Помощь"),
     ])
+
     scheduler = AsyncIOScheduler(timezone=TIMEZONE)
     scheduler.add_job(check_and_send_reminders, CronTrigger(minute="*"), args=[bot])
     scheduler.start()
-    logger.info("Бот запущен")
+
+    logger.info("Бот запущен!")
     await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
     asyncio.run(main())
-        
