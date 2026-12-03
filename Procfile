@@ -1,0 +1,1 @@
+worker: python ksipt_bot.py
