@@ -1,0 +1,289 @@
+import asyncio
+import json
+import logging
+import os
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+import aiohttp
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.filters import CommandStart
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+BASE_DIR = Path(__file__).resolve().parent
+FALLBACK_SCHEDULE_PATH = BASE_DIR / "schedule_fallback.json"
+FALLBACK_GROUPS_PATH = BASE_DIR / "groups_fallback.json"
+
+API_BASE_URL = "https://ksiptrasp.ru/api"
+DEFAULT_GROUP = "ИВ1-25"
+DEFAULT_WEEK_START = "2026-12-07"
+
+WEEKDAY_NAMES = {
+    0: "Понедельник",
+    1: "Вторник",
+    2: "Среда",
+    3: "Четверг",
+    4: "Пятница",
+    5: "Суббота",
+    6: "Воскресенье",
+}
+
+WEEKDAY_SHORT = [
+    ("Понедельник", "Пн"),
+    ("Вторник", "Вт"),
+    ("Среда", "Ср"),
+    ("Четверг", "Чт"),
+    ("Пятница", "Пт"),
+]
+
+router = Router()
+
+# Простое хранилище выбранной группы в памяти (group -> chat_id)
+user_groups: dict[int, str] = {}
+
+
+def get_proxy() -> str | None:
+    proxy = (
+        os.getenv("HTTPS_PROXY")
+        or os.getenv("https_proxy")
+        or os.getenv("HTTP_PROXY")
+        or os.getenv("http_proxy")
+        or os.getenv("PROXY_URL")
+    )
+    if not proxy:
+        return None
+    return proxy.strip().rstrip("/")
+
+
+def load_json_file(path: Path) -> Any | None:
+    if not path.exists():
+        return None
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as exc:
+        logger.warning("Не удалось прочитать %s: %s", path.name, exc)
+        return None
+
+
+def get_monday_iso(target_date: date | None = None) -> str:
+    d = target_date or date.today()
+    monday = d - timedelta(days=d.weekday())
+    return monday.isoformat()
+
+
+def get_day_name(target_date: date | None = None) -> str:
+    d = target_date or date.today()
+    return WEEKDAY_NAMES.get(d.weekday(), "Понедельник")
+
+
+async def fetch_live_schedule(group: str, week_start: str) -> dict[str, Any] | None:
+    """Пробует забрать расписание напрямую с API. При ошибке возвращает None."""
+    encoded_group = quote(group, safe="")
+    url = f"{API_BASE_URL}/groups/{encoded_group}/timetable?weekStart={week_start}"
+    proxy = get_proxy()
+    timeout = aiohttp.ClientTimeout(total=5, connect=3)
+
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url, proxy=proxy) as resp:
+                if resp.status != 200:
+                    logger.warning("API вернул статус %s для %s", resp.status, url)
+                    return None
+                data = await resp.json(content_type=None)
+                if isinstance(data, dict) and data.get("days"):
+                    return data
+                return None
+    except Exception as exc:
+        logger.warning("Запрос к API не удался (%s): %s", url, exc)
+        return None
+
+
+def format_day_schedule(
+    data: dict[str, Any],
+    day_name: str,
+    *,
+    is_fallback: bool = False,
+) -> str:
+    group_name = data.get("group") or DEFAULT_GROUP
+    days = data.get("days") or []
+
+    day_block = next(
+        (d for d in days if str(d.get("day", "")).strip().lower() == day_name.lower()),
+        None,
+    )
+
+    if not day_block or not day_block.get("lessons"):
+        text = f"📅 <b>{group_name}</b> — {day_name}\n\nПар по расписанию нет."
+    else:
+        date_str = day_block.get("date", "")
+        header = f"📅 <b>{group_name}</b> — {day_name}"
+        if date_str:
+            header += f" ({date_str})"
+        lines = [header, ""]
+
+        for lesson in day_block["lessons"]:
+            num = lesson.get("number", "•")
+            time_str = lesson.get("time") or "время не указано"
+            subject = lesson.get("subject") or "Предмет не указан"
+            room = lesson.get("room")
+            teacher = lesson.get("teacher")
+
+            line = f"<b>{num}.</b> <code>{time_str}</code> — {subject}"
+            extras = []
+            if room:
+                extras.append(f"каб. {room}")
+            if teacher:
+                extras.append(teacher)
+            if extras:
+                line += f"\n    <i>{', '.join(extras)}</i>"
+            lines.append(line)
+
+        text = "\n".join(lines)
+
+    if is_fallback:
+        week_start = data.get("weekStart", DEFAULT_WEEK_START)
+        week_end = data.get("weekEnd", "2026-12-13")
+        text += f"\n\n⚠️ <i>Показано резервное расписание ({week_start} — {week_end}).</i>"
+
+    return text
+
+
+async def get_formatted_day(group: str, day_name: str, week_start: str | None = None) -> str:
+    ws = week_start or get_monday_iso()
+
+    live_data = await fetch_live_schedule(group, ws)
+    if live_data:
+        return format_day_schedule(live_data, day_name, is_fallback=False)
+
+    fallback_data = load_json_file(FALLBACK_SCHEDULE_PATH)
+    if fallback_data:
+        return format_day_schedule(fallback_data, day_name, is_fallback=True)
+
+    return "❌ Сайт расписания недоступен, а резервный файл не найден."
+
+
+def build_schedule_keyboard(selected_day: str) -> InlineKeyboardMarkup:
+    day_buttons = [
+        InlineKeyboardButton(
+            text=f"[{short}]" if full == selected_day else short,
+            callback_data=f"day:{full}",
+        )
+        for full, short in WEEKDAY_SHORT
+    ]
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            day_buttons,
+            [
+                InlineKeyboardButton(text="📅 Сегодня", callback_data="today"),
+                InlineKeyboardButton(text="🔄 Обновить", callback_data=f"day:{selected_day}"),
+            ],
+        ]
+    )
+
+
+def get_available_groups() -> list[str]:
+    groups_data = load_json_file(FALLBACK_GROUPS_PATH)
+    if isinstance(groups_data, list) and groups_data:
+        names = []
+        for item in groups_data:
+            if isinstance(item, str):
+                names.append(item)
+            elif isinstance(item, dict) and item.get("name"):
+                names.append(str(item["name"]))
+        if names:
+            return names
+    return [DEFAULT_GROUP]
+
+
+@router.message(CommandStart())
+async def cmd_start(message: Message) -> None:
+    user_id = message.from_user.id if message.from_user else 0
+    group = user_groups.get(user_id, DEFAULT_GROUP)
+    today_name = get_day_name()
+    target_day = today_name if today_name in WEEKDAY_NAMES.values() else "Понедельник"
+
+    text = await get_formatted_day(group, target_day)
+    await message.answer(
+        text,
+        parse_mode="HTML",
+        reply_markup=build_schedule_keyboard(target_day),
+    )
+
+
+@router.message(F.text.startswith("/group"))
+async def cmd_group(message: Message) -> None:
+    parts = (message.text or "").split(maxsplit=1)
+    user_id = message.from_user.id if message.from_user else 0
+    if len(parts) < 2 or not parts[1].strip():
+        available = ", ".join(get_available_groups()[:10])
+        await message.answer(f"Укажи группу: <code>/group ИВ1-25</code>\nДоступно: {available}", parse_mode="HTML")
+        return
+
+    chosen_group = parts[1].strip().upper()
+    user_groups[user_id] = chosen_group
+    today_name = get_day_name()
+    target_day = today_name if today_name in WEEKDAY_NAMES.values() else "Понедельник"
+
+    text = await get_formatted_day(chosen_group, target_day)
+    await message.answer(
+        text,
+        parse_mode="HTML",
+        reply_markup=build_schedule_keyboard(target_day),
+    )
+
+
+@router.callback_query(F.data == "today")
+async def cb_today(callback: CallbackQuery) -> None:
+    user_id = callback.from_user.id if callback.from_user else 0
+    group = user_groups.get(user_id, DEFAULT_GROUP)
+    today_name = get_day_name()
+    target_day = today_name if today_name in WEEKDAY_NAMES.values() else "Понедельник"
+
+    text = await get_formatted_day(group, target_day)
+    await callback.message.edit_text(
+        text,
+        parse_mode="HTML",
+        reply_markup=build_schedule_keyboard(target_day),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("day:"))
+async def cb_day(callback: CallbackQuery) -> None:
+    user_id = callback.from_user.id if callback.from_user else 0
+    group = user_groups.get(user_id, DEFAULT_GROUP)
+    day_name = (callback.data or "day:Понедельник").split(":", maxsplit=1)[1]
+
+    text = await get_formatted_day(group, day_name)
+    await callback.message.edit_text(
+        text,
+        parse_mode="HTML",
+        reply_markup=build_schedule_keyboard(day_name),
+    )
+    await callback.answer()
+
+
+async def main() -> None:
+    token = os.getenv("BOT_TOKEN")
+    if not token:
+        raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
+
+    bot = Bot(token=token)
+    dp = Dispatcher()
+    dp.include_router(router)
+
+    logger.info("Бот запущен. Прокси: %s", get_proxy() or "не задан")
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
