@@ -26,13 +26,14 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-API_BASE = "https://ksiptrasp.ru/api"
 TIMEZONE = ZoneInfo("Europe/Moscow")
 DB_PATH = "ksipt_bot.db"
 SYNC_INTERVAL_MINUTES = 30
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+API_BASE = os.getenv("API_BASE", "https://ksiptrasp.ru/api").rstrip("/")
 
 
 class GroupStates(StatesGroup):
@@ -153,10 +154,6 @@ async def get_cached_schedule(group_id: str, monday: date) -> Optional[Dict]:
 
 
 async def save_cached_schedule(group_id: str, monday: date, lessons: List[Dict]) -> Tuple[bool, str]:
-    """
-    Сохраняет расписание в кэш.
-    Возвращает (changed, new_hash), где changed=True, если расписание уже существовало и изменилось.
-    """
     week = monday.strftime("%Y-%m-%d")
     new_hash = calc_hash(lessons)
     now_iso = datetime.now(TIMEZONE).isoformat()
@@ -177,19 +174,30 @@ async def save_cached_schedule(group_id: str, monday: date, lessons: List[Dict])
     return changed, new_hash
 
 
-async def api_get(path: str) -> Any:
+async def api_get(path: str, retries: int = 3) -> Any:
     url = f"{API_BASE}{path}"
-    logger.info(f"Запрос: {url}")
-    async with aiohttp.ClientSession() as session:
-        async with session.get(url, timeout=aiohttp.ClientTimeout(total=25)) as resp:
-            text = await resp.text()
-            logger.info(f"Статус: {resp.status}, длина ответа: {len(text)}")
-            if resp.status != 200:
-                raise Exception(f"HTTP {resp.status}: {text[:200]}")
-            try:
-                return await resp.json()
-            except Exception:
-                raise Exception(f"Не JSON: {text[:300]}")
+    last_err: Optional[Exception] = None
+
+    for attempt in range(1, retries + 1):
+        logger.info(f"Запрос (попытка {attempt}/{retries}): {url}")
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=25)) as resp:
+                    text = await resp.text()
+                    logger.info(f"Статус: {resp.status}, длина ответа: {len(text)}")
+                    if resp.status != 200:
+                        raise Exception(f"HTTP {resp.status}: {text[:200]}")
+                    try:
+                        return await resp.json()
+                    except Exception:
+                        raise Exception(f"Не JSON: {text[:300]}")
+        except Exception as e:
+            last_err = e
+            logger.warning(f"Ошибка запроса к {url} (попытка {attempt}): {e}")
+            if attempt < retries:
+                await asyncio.sleep(1.5 * attempt)
+
+    raise Exception(f"{last_err}")
 
 
 async def fetch_groups_from_api() -> List[Dict]:
@@ -224,10 +232,6 @@ async def fetch_timetable_from_api(group_id: str, monday: date) -> List[Dict]:
 
 
 async def sync_group_week(group_id: str, monday: date) -> Tuple[List[Dict], bool, str]:
-    """
-    Запрашивает расписание с сайта и обновляет кэш.
-    Возвращает (lessons, changed, updated_at).
-    """
     lessons = await fetch_timetable_from_api(group_id, monday)
     changed, _ = await save_cached_schedule(group_id, monday, lessons)
     updated_at = datetime.now(TIMEZONE).strftime("%d.%m %H:%M")
@@ -235,10 +239,6 @@ async def sync_group_week(group_id: str, monday: date) -> Tuple[List[Dict], bool
 
 
 async def get_timetable(group_id: str, monday: date, sync_first: bool = True) -> Tuple[List[Dict], str, bool]:
-    """
-    Возвращает (lessons, sync_label, from_cache_fallback).
-    При ошибке сети пытается отдать данные из кэша.
-    """
     if sync_first:
         try:
             lessons, _, updated_at = await sync_group_week(group_id, monday)
@@ -264,7 +264,10 @@ async def notify_schedule_changed(bot: Bot, user_ids_csv: str, group_name: str, 
     if not user_ids:
         return
     week_str = monday.strftime("%d.%m.%Y")
-    text = f"🔔 Обновилось расписание группы <b>{group_name}</b> (неделя от {week_str}).\nНажми «📅 Сегодня» или «📆 Завтра», чтобы посмотреть изменения."
+    text = (
+        f"🔔 Обновилось расписание группы <b>{group_name}</b> (неделя от {week_str}).\n"
+        f"Нажми «📅 Сегодня» или «📆 Завтра», чтобы посмотреть изменения."
+    )
     async with aiosqlite.connect(DB_PATH) as db:
         for uid in user_ids:
             async with db.execute("SELECT reminders FROM users WHERE user_id = ?", (uid,)) as cur:
