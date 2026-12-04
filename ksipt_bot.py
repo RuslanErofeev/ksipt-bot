@@ -1,5 +1,5 @@
  """
-Бот расписания КСИПТ — версия с отладкой
+Бот расписания КСИПТ для PythonAnywhere
 """
 
 import asyncio
@@ -20,10 +20,8 @@ from aiogram.types import (
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from apscheduler.triggers.cron import CronTrigger
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
+BOT_TOKEN = "СЮДА_ВСТАВЬ_СВОЙ_ТОКЕН"
 API_BASE = "https://ksiptrasp.ru/api"
 TIMEZONE = ZoneInfo("Europe/Moscow")
 DB_PATH = "ksipt_bot.db"
@@ -43,7 +41,6 @@ async def init_db():
                 user_id INTEGER PRIMARY KEY,
                 group_id TEXT,
                 group_name TEXT,
-                reminders INTEGER DEFAULT 1,
                 created_at TEXT
             )
         """)
@@ -61,8 +58,8 @@ async def get_user(user_id: int) -> Optional[Dict]:
 async def save_group(user_id: int, group_id: str, group_name: str):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""
-            INSERT INTO users (user_id, group_id, group_name, reminders, created_at)
-            VALUES (?, ?, ?, 1, ?)
+            INSERT INTO users (user_id, group_id, group_name, created_at)
+            VALUES (?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 group_id = excluded.group_id,
                 group_name = excluded.group_name
@@ -72,32 +69,21 @@ async def save_group(user_id: int, group_id: str, group_name: str):
 
 async def api_get(path: str) -> Any:
     url = f"{API_BASE}{path}"
-    logger.info(f"Запрос: {url}")
     async with aiohttp.ClientSession() as session:
         async with session.get(url, timeout=aiohttp.ClientTimeout(total=25)) as resp:
-            text = await resp.text()
-            logger.info(f"Статус: {resp.status}, длина ответа: {len(text)}")
             if resp.status != 200:
-                raise Exception(f"HTTP {resp.status}: {text[:200]}")
-            try:
-                return await resp.json()
-            except Exception as e:
-                raise Exception(f"Не JSON: {text[:300]}")
+                text = await resp.text()
+                raise Exception(f"HTTP {resp.status}: {text[:150]}")
+            return await resp.json()
 
 
 async def get_groups() -> List[Dict]:
-    data = await api_get("/groups")
-    if not isinstance(data, list):
-        raise Exception(f"Ожидался список, получено: {type(data)}")
-    return data
+    return await api_get("/groups")
 
 
 async def get_timetable(group_id: str, monday: date) -> List[Dict]:
     week = monday.strftime("%Y-%m-%d")
-    data = await api_get(f"/groups/{group_id}/timetable?weekStart={week}")
-    if not isinstance(data, list):
-        raise Exception(f"Расписание не список: {type(data)}")
-    return data
+    return await api_get(f"/groups/{group_id}/timetable?weekStart={week}")
 
 
 def monday_of(d: date = None) -> date:
@@ -140,8 +126,8 @@ def groups_kb(groups: List[Dict], page: int = 0) -> InlineKeyboardMarkup:
     chunk = groups[start:end]
     rows = []
     for g in chunk:
-        name = g.get("name") or g.get("title") or str(g.get("id", "?"))
-        gid = g.get("id") or g.get("groupId") or ""
+        name = g.get("name", "?")
+        gid = g.get("id", "")
         rows.append([InlineKeyboardButton(text=name, callback_data=f"g:{gid}:{name[:30]}")])
     nav = []
     if page > 0:
@@ -160,21 +146,16 @@ router = Router()
 async def start(message: Message, state: FSMContext):
     user = await get_user(message.from_user.id)
     if user and user.get("group_name"):
-        await message.answer(
-            f"Привет! Группа: <b>{user['group_name']}</b>",
-            reply_markup=main_kb(), parse_mode="HTML"
-        )
+        await message.answer(f"Привет! Группа: <b>{user['group_name']}</b>", reply_markup=main_kb(), parse_mode="HTML")
     else:
-        await message.answer("Привет! Загружаю группы с сайта...")
+        await message.answer("Привет! Загружаю группы...")
         try:
-            groups = await get_groups()
-            groups = sorted(groups, key=lambda x: x.get("name", ""))
+            groups = sorted(await get_groups(), key=lambda x: x.get("name", ""))
             await state.update_data(groups=groups)
-            await message.answer(f"Найдено групп: {len(groups)}\nВыбери:", reply_markup=groups_kb(groups))
+            await message.answer(f"Найдено групп: {len(groups)}", reply_markup=groups_kb(groups))
             await state.set_state(GroupStates.waiting)
         except Exception as e:
-            logger.exception("Ошибка в /start")
-            await message.answer(f"❌ Ошибка загрузки групп:\n<code>{e}</code>", parse_mode="HTML")
+            await message.answer(f"❌ Ошибка:\n<code>{e}</code>", parse_mode="HTML")
 
 
 @router.message(F.text == "👥 Сменить группу")
@@ -182,13 +163,11 @@ async def start(message: Message, state: FSMContext):
 async def change_group(message: Message, state: FSMContext):
     await message.answer("Загружаю группы...")
     try:
-        groups = await get_groups()
-        groups = sorted(groups, key=lambda x: x.get("name", ""))
+        groups = sorted(await get_groups(), key=lambda x: x.get("name", ""))
         await state.update_data(groups=groups)
         await message.answer(f"Найдено: {len(groups)}", reply_markup=groups_kb(groups))
         await state.set_state(GroupStates.waiting)
     except Exception as e:
-        logger.exception("Ошибка загрузки групп")
         await message.answer(f"❌ Ошибка:\n<code>{e}</code>", parse_mode="HTML")
 
 
@@ -203,16 +182,12 @@ async def page_cb(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("g:"))
 async def select_group(callback: CallbackQuery, state: FSMContext):
-    try:
-        parts = callback.data.split(":", 2)
-        gid = parts[1]
-        gname = parts[2] if len(parts) > 2 else "?"
-        await save_group(callback.from_user.id, gid, gname)
-        await state.clear()
-        await callback.message.edit_text(f"✅ Группа: <b>{gname}</b>", parse_mode="HTML")
-        await callback.message.answer("Готово!", reply_markup=main_kb())
-    except Exception as e:
-        await callback.message.answer(f"Ошибка сохранения: {e}")
+    parts = callback.data.split(":", 2)
+    gid, gname = parts[1], parts[2]
+    await save_group(callback.from_user.id, gid, gname)
+    await state.clear()
+    await callback.message.edit_text(f"✅ Группа: <b>{gname}</b>", parse_mode="HTML")
+    await callback.message.answer("Готово!", reply_markup=main_kb())
     await callback.answer()
 
 
@@ -226,13 +201,13 @@ async def today(message: Message):
     try:
         today = datetime.now(TIMEZONE).date()
         lessons = await get_timetable(user["group_id"], monday_of(today))
-        day = [l for l in lessons if str(l.get("occurrenceDate", "")).startswith(today.isoformat())]
+        day = [l for l in lessons if str(l.get("occurrenceDate","")).startswith(today.isoformat())]
         if not day:
             day = [l for l in lessons if l.get("dayOfWeek") == today.isoweekday()]
         text = format_day(day, f"📅 Сегодня — {user['group_name']}")
         await message.answer(text, parse_mode="HTML", reply_markup=main_kb())
     except Exception as e:
-        await message.answer(f"❌ Ошибка расписания:\n<code>{e}</code>", parse_mode="HTML")
+        await message.answer(f"❌ Ошибка:\n<code>{e}</code>", parse_mode="HTML")
 
 
 @router.message(F.text == "📆 Завтра")
@@ -245,7 +220,7 @@ async def tomorrow(message: Message):
     try:
         tom = datetime.now(TIMEZONE).date() + timedelta(days=1)
         lessons = await get_timetable(user["group_id"], monday_of(tom))
-        day = [l for l in lessons if str(l.get("occurrenceDate", "")).startswith(tom.isoformat())]
+        day = [l for l in lessons if str(l.get("occurrenceDate","")).startswith(tom.isoformat())]
         if not day:
             day = [l for l in lessons if l.get("dayOfWeek") == tom.isoweekday()]
         text = format_day(day, f"📆 Завтра — {user['group_name']}")
@@ -277,27 +252,19 @@ async def week(message: Message):
             for les in sorted(day_les, key=lambda x: x.get("lessonNumber", 0)):
                 t = f"{les.get('startTime','?')}–{les.get('endTime','?')}"
                 parts.append(f"  {les.get('lessonNumber')}. {t} | {les.get('subject') or '—'}")
-        text = "\n".join(parts)
-        await message.answer(text[:4000], parse_mode="HTML", reply_markup=main_kb())
+        await message.answer("\n".join(parts)[:4000], parse_mode="HTML", reply_markup=main_kb())
     except Exception as e:
         await message.answer(f"❌ Ошибка:\n<code>{e}</code>", parse_mode="HTML")
 
 
 async def main():
-    if not BOT_TOKEN:
-        print("Нет токена")
+    if not BOT_TOKEN or "СЮДА" in BOT_TOKEN:
+        print("Вставь токен в код!")
         return
     await init_db()
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
-    await bot.set_my_commands([
-        BotCommand(command="start", description="Старт"),
-        BotCommand(command="today", description="Сегодня"),
-        BotCommand(command="tomorrow", description="Завтра"),
-        BotCommand(command="week", description="Неделя"),
-        BotCommand(command="group", description="Сменить группу"),
-    ])
     logger.info("Бот запущен")
     await dp.start_polling(bot)
 
