@@ -303,5 +303,4 @@ async def get_timetable(group_id: str, monday: date, sync_first: bool = True) ->
     return lessons, f"обновлено {updated_at}", False
 
 async def notify_schedule_changed(bot: Bot, user_ids_csv: str, group_name: str, monday: date):
-    user_ids = [
-            
+    user_ids = [user_ids = [int(uid) for uid in (user_ids_csv or "").split(",") if uid.strip().isdigit()]
