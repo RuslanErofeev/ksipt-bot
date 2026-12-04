@@ -284,6 +284,5 @@ async def main() -> None:
     logger.info("Бот запущен. Прокси: %s", get_proxy() or "не задан")
     await dp.start_polling(bot)
 
-
 if __name__ == "__main__":
     asyncio.run(main())
