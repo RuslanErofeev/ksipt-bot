@@ -664,6 +664,9 @@ async def main():
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
+        dp = Dispatcher(storage=MemoryStorage())
+    dp.include_router(router)
+    dp.include_router(admin_router)
 
     scheduler = AsyncIOScheduler(timezone=TIMEZONE)
     scheduler.add_job(
