@@ -1,7 +1,6 @@
 """
 Бот расписания КСИПТ — версия с отладкой и синхронизацией с сайтом
 """
-from fallback_service import format_fallback_day
 
 import asyncio
 import hashlib
