@@ -1,7 +1,6 @@
 """
 Бот расписания КСИПТ — версия с отладкой и синхронизацией с сайтом
 """
-from admin_schedule import admin_router
 
 import asyncio
 import hashlib
@@ -666,7 +665,6 @@ async def main():
     dp.include_router(router)
         dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
-    dp.include_router(admin_router)
 
     scheduler = AsyncIOScheduler(timezone=TIMEZONE)
     scheduler.add_job(
