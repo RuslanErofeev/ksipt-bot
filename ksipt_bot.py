@@ -1,6 +1,7 @@
 """
 Бот расписания КСИПТ — версия с отладкой и синхронизацией с сайтом
 """
+from admin_schedule import admin_router
 
 import asyncio
 import hashlib
