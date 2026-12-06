@@ -457,6 +457,16 @@ async def change_group(message: Message, state: FSMContext):
     await message.answer("Загружаю группы...")
     try:
         groups, src = await get_groups()
+
+# Убираем дубликаты
+seen = set()
+unique = []
+for g in groups:
+    name = g.get("name", "")
+    if name and name not in seen:
+        seen.add(name)
+        unique.append(g)
+groups = sorted(unique, key=lambda x: x.get("name", "")
         await state.update_data(groups=groups, filtered_groups=groups)
         await message.answer(
             f"Найдено: {len(groups)} ({src})\nВыбери группу или напиши название для поиска:",
