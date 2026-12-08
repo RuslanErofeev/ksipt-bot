@@ -27,7 +27,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 API_BASE = "https://ksiptrasp.ru/api"
 TIMEZONE = ZoneInfo("Europe/Moscow")
 DB_PATH = "/data/ksipt_bot.db"
-REMIND_MINUTES = 15
+REMIND_MINUTES = 120
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
