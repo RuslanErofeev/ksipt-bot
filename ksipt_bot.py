@@ -1,5 +1,6 @@
 """
-Бот расписания КСИПТ (группы + преподаватели + напоминания)
+Бот расписания КСИПТ
+Группы + Преподаватели + Напоминания
 """
 
 import asyncio
@@ -27,7 +28,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 API_BASE = "https://ksiptrasp.ru/api"
 TIMEZONE = ZoneInfo("Europe/Moscow")
 DB_PATH = "/data/ksipt_bot.db"
-REMIND_MINUTES = 120
+REMIND_MINUTES = 15
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -42,6 +43,7 @@ class TeacherStates(StatesGroup):
     searching = State()
 
 
+# ==================== БАЗА ====================
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""
@@ -55,9 +57,9 @@ async def init_db():
                 created_at TEXT
             )
         """)
-        for col in ["teacher_id", "teacher_name", "reminders"]:
+        for col, typ in [("teacher_id", "TEXT"), ("teacher_name", "TEXT"), ("reminders", "INTEGER DEFAULT 1")]:
             try:
-                await db.execute(f"ALTER TABLE users ADD COLUMN {col} {'INTEGER DEFAULT 1' if col == 'reminders' else 'TEXT'}")
+                await db.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
             except:
                 pass
         await db.commit()
@@ -108,6 +110,7 @@ async def get_users_for_reminders() -> List[Dict]:
             return [dict(r) for r in await cur.fetchall()]
 
 
+# ==================== API ====================
 async def api_get(path: str) -> Any:
     url = f"{API_BASE}{path}"
     async with aiohttp.ClientSession() as session:
@@ -119,11 +122,21 @@ async def api_get(path: str) -> Any:
 
 
 async def get_groups() -> List[Dict]:
-    return await api_get("/groups")
+    data = await api_get("/groups")
+    # Убираем дубликаты по имени
+    seen = set()
+    unique = []
+    for g in data:
+        name = g.get("name", "").strip()
+        if name and name not in seen:
+            seen.add(name)
+            unique.append(g)
+    return sorted(unique, key=lambda x: x.get("name", ""))
 
 
 async def get_teachers() -> List[Dict]:
-    return await api_get("/teachers")
+    data = await api_get("/teachers")
+    return sorted(data, key=lambda x: x.get("name", ""))
 
 
 async def get_timetable(group_id: str, monday: date) -> List[Dict]:
@@ -136,6 +149,7 @@ async def get_teacher_timetable(teacher_id: str, monday: date) -> List[Dict]:
     return await api_get(f"/teachers/{teacher_id}/timetable?weekStart={week}")
 
 
+# ==================== УТИЛИТЫ ====================
 def monday_of(d: date = None) -> date:
     if d is None:
         d = datetime.now(TIMEZONE).date()
@@ -206,6 +220,7 @@ def teachers_kb(teachers: List[Dict], page: int = 0) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+# ==================== ХЕНДЛЕРЫ ====================
 router = Router()
 
 
@@ -225,7 +240,7 @@ async def start(message: Message, state: FSMContext):
 async def change_group(message: Message, state: FSMContext):
     await message.answer("Загружаю группы...")
     try:
-        groups = sorted(await get_groups(), key=lambda x: x.get("name", ""))
+        groups = await get_groups()
         await state.update_data(groups=groups)
         await message.answer(f"Найдено: {len(groups)}", reply_markup=groups_kb(groups))
         await state.set_state(GroupStates.waiting)
@@ -238,7 +253,7 @@ async def change_group(message: Message, state: FSMContext):
 async def change_teacher(message: Message, state: FSMContext):
     await message.answer("Загружаю преподавателей...")
     try:
-        teachers = sorted(await get_teachers(), key=lambda x: x.get("name", ""))
+        teachers = await get_teachers()
         await state.update_data(teachers=teachers)
         await message.answer(f"Найдено: {len(teachers)}", reply_markup=teachers_kb(teachers))
         await state.set_state(TeacherStates.waiting)
@@ -264,7 +279,7 @@ async def teacher_page(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "tsearch")
 async def teacher_search(callback: CallbackQuery, state: FSMContext):
-    await callback.message.answer("Введи фамилию преподавателя:")
+    await callback.message.answer("Введи фамилию (или часть имени) преподавателя:")
     await state.set_state(TeacherStates.searching)
     await callback.answer()
 
@@ -274,9 +289,10 @@ async def process_search(message: Message, state: FSMContext):
     query = message.text.strip().lower()
     try:
         teachers = await get_teachers()
-        found = sorted([t for t in teachers if query in t.get("name", "").lower()], key=lambda x: x.get("name", ""))
+        found = [t for t in teachers if query in t.get("name", "").lower()]
+        found = sorted(found, key=lambda x: x.get("name", ""))
         if not found:
-            await message.answer("Никого не нашёл")
+            await message.answer("Никого не нашёл. Попробуй /teacher")
             return
         await state.update_data(teachers=found)
         await message.answer(f"Найдено: {len(found)}", reply_markup=teachers_kb(found))
@@ -301,7 +317,7 @@ async def select_teacher(callback: CallbackQuery, state: FSMContext):
     await save_teacher(callback.from_user.id, parts[1], parts[2])
     await state.clear()
     await callback.message.edit_text(f"✅ Преподаватель: <b>{parts[2]}</b>", parse_mode="HTML")
-    await callback.message.answer("Готово!", reply_markup=main_kb())
+    await callback.message.answer("Готово! Теперь можно смотреть его расписание.", reply_markup=main_kb())
     await callback.answer()
 
 
@@ -388,9 +404,11 @@ async def week(message: Message):
         else:
             await message.answer("Сначала выбери группу или преподавателя")
             return
+
         by_day = {}
         for l in lessons:
             by_day.setdefault(l.get("dayOfWeek"), []).append(l)
+
         parts = [f"<b>🗓 Неделя — {name}</b>\n"]
         for d in range(1, 8):
             day_les = by_day.get(d, [])
@@ -420,7 +438,7 @@ async def reminders_cmd(message: Message):
     ]])
     await message.answer(
         f"Напоминания сейчас: <b>{'включены ✅' if on else 'выключены ❌'}</b>\n"
-        f"Бот присылает сообщение за {REMIND_MINUTES} минут до начала пары.",
+        f"Бот присылает сообщение за {REMIND_MINUTES} минут до начала пары (только для групп).",
         parse_mode="HTML", reply_markup=kb
     )
 
@@ -433,6 +451,7 @@ async def rem_cb(callback: CallbackQuery):
     await callback.answer()
 
 
+# ==================== НАПОМИНАНИЯ ====================
 async def check_reminders(bot: Bot):
     now = datetime.now(TIMEZONE)
     target = (now + timedelta(minutes=REMIND_MINUTES)).strftime("%H:%M")
